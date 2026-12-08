@@ -151,11 +151,11 @@ class CatalogService:
 
     def package(self, package_path):
         clean = _safe_relative(package_path)
-        rows = self.packages()
-        for row in rows:
-            if row['package_path'] == clean:
-                return row
-        raise KeyError('exported package not found: {}'.format(clean))
+        rows = self.index.catalog_packages(package_path=clean)
+        if not rows:
+            raise KeyError('exported package not found: {}'.format(clean))
+        jobs = self.state.jobs(package=self.root / clean)
+        return dict(rows[0], job=jobs[0] if jobs else None)
 
     def package_directory(self, package_path):
         row = self.package(package_path)

@@ -129,7 +129,7 @@ class ResultIndex:
                     pass
         return self.summary()
 
-    def catalog_packages(self, query=None, identifiers=None):
+    def catalog_packages(self, query=None, identifiers=None, *, package_path=None):
         """Return every exported package with a compact fit-state summary."""
 
         with _connection(self.path) as connection:
@@ -139,6 +139,8 @@ class ResultIndex:
             search_cte = ''
             search_join = ''
             search_order = ''
+            if package_path is not None:
+                clauses.append('p.path = ?')
             if query:
                 normalized = _normalize_search_text(query)
                 compact = _compact_search_text(query)
@@ -172,6 +174,8 @@ class ResultIndex:
                     '%' + normalized_like + '%',
                     '%' + compact_like + '%',
                 ))
+            if package_path is not None:
+                values.append(package_path)
             if identifiers is not None:
                 identifiers = tuple(dict.fromkeys(
                     str(value) for value in identifiers

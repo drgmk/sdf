@@ -3,7 +3,7 @@ import json
 from threading import Event, Lock, Thread
 
 from .test_catalog_server import _catalog
-from .test_dataset import _write_rawphot
+from .test_dataset import _write_empty_rawphot, _write_rawphot
 import sdf.catalog_sync
 
 
@@ -92,6 +92,77 @@ def test_sync_indexes_and_queues_new_exported_package(tmp_path):
     assert service.package('new-package')['status'] == 'unfit'
     assert service.state.jobs()[0].actor == 'sdf watcher'
     assert service.state.last_actor() is None
+
+
+def test_sync_skips_export_with_no_usable_observations(tmp_path):
+    service = _catalog(tmp_path)
+    synchronizer = sdf.catalog_sync.CatalogSynchronizer(service)
+    empty = tmp_path / 'a-empty'
+    valid = tmp_path / 'z-valid'
+    empty.mkdir()
+    valid.mkdir()
+    _write_empty_rawphot(empty / 'target-rawphot.txt', 'sdb-empty', 'HD 998')
+    _write_rawphot(valid / 'target-rawphot.txt', sdbid='sdb-valid', main_id='HD 999')
+    _publish_export_generation(tmp_path, 1, (empty.name, valid.name))
+
+    result = synchronizer.sync()
+
+    assert result['added'] == (empty.name, valid.name)
+    assert len(result['queued']) == 1
+    assert [job.package_path for job in service.state.jobs()] == [str(valid)]
+
+    (empty / 'target-rawphot.txt').unlink()
+    _write_rawphot(empty / 'target-rawphot.txt', sdbid='sdb-empty', main_id='HD 998')
+    _publish_export_generation(tmp_path, 2, (empty.name,))
+
+    recovered = synchronizer.sync()
+    assert recovered['changed'] == (empty.name,)
+    assert len(recovered['queued']) == 1
+    assert [job.package_path for job in service.state.jobs()] == [str(empty), str(valid)]
+
+
+def test_startup_autofit_uses_existing_generation_and_refreshes_old_input(tmp_path):
+    service = _catalog(tmp_path)
+    before = service.package('package')['input_fingerprint']
+    rawphot = tmp_path / 'package' / 'target-rawphot.txt'
+    rawphot.unlink()
+    _write_rawphot(rawphot, flux=2.0)
+    _publish_export_generation(tmp_path, 1, ('package',))
+    synchronizer = sdf.catalog_sync.CatalogSynchronizer(service)
+
+    assert synchronizer.sync()['queued'] == ()
+    result = synchronizer.sync(autofit_existing=True)
+
+    assert len(result['queued']) == 1
+    assert service.package('package')['input_fingerprint'] != before
+    assert synchronizer.sync(autofit_existing=True)['queued'] == ()
+
+
+def test_startup_autofit_retries_busy_export_and_sync_failure(
+        tmp_path, monkeypatch, caplog):
+    service = _catalog(tmp_path)
+    _publish_export_generation(tmp_path, 1, ('package',))
+    synchronizer = sdf.catalog_sync.CatalogSynchronizer(service)
+    stop = Event()
+    original = synchronizer.sync
+    attempted = []
+
+    def sync(*, autofit_existing, **kwargs):
+        attempted.append(autofit_existing)
+        if len(attempted) == 1:
+            return {'export_busy': True}
+        if len(attempted) == 2:
+            raise RuntimeError('transient sync failure')
+        if len(attempted) == 4:
+            stop.set()
+        return original(autofit_existing=autofit_existing, **kwargs)
+
+    monkeypatch.setattr(synchronizer, 'sync', sync)
+    synchronizer.run(stop, poll_seconds=0, autofit_existing=True)
+
+    assert attempted == [True, True, True, False]
+    assert len(service.state.jobs()) == 1
+    assert 'Export watcher sync failed; will retry' in caplog.text
 
 
 def test_sync_uses_export_generation_without_rescanning_tree(
